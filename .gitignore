@@ -1,0 +1,6 @@
+# Go build cache and temp
+.gocache/
+.gotmp/
+
+# Claude Code
+.claude/

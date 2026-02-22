@@ -1,0 +1,97 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+  schedule:
+    - cron: '0 3 * * *'
+  workflow_dispatch:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+
+      - name: Unit tests (release)
+        run: go test ./... -count=1
+
+      - name: Unit tests (debug tag)
+        run: go test ./... -tags=iro_pro_debug -count=1
+
+      - name: Race detector
+        run: go test ./... -race -count=1
+
+      - name: Checkptr
+        run: go test ./... -gcflags=all=-d=checkptr=2 -count=1
+
+      - name: GC stress (GOGC=1)
+        run: GOGC=1 go test ./... -count=1
+
+      - name: Green Tea GC experiment
+        run: GOEXPERIMENT=greenteagc go test ./... -count=1
+
+      - name: Fuzz smoke
+        if: github.event_name == 'schedule'
+        run: go test ./pro -run=^$ -fuzz=Fuzz -fuzztime=30s
+
+      - name: Benchmarks
+        run: go test ./... -run=^$ -bench=. -benchmem
+
+  bench-regression:
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.x'
+
+      - name: Install benchstat
+        run: go install golang.org/x/perf/cmd/benchstat@latest
+
+      - name: Benchmark base
+        run: |
+          git fetch origin "${{ github.base_ref }}" --depth=1
+          git checkout --detach "origin/${{ github.base_ref }}"
+          go test ./tests -run=^$ -bench='BenchmarkConnPool|BenchmarkPushPop|BenchmarkMoveToFront|BenchmarkRemoveMiddle' -benchmem -count=10 > /tmp/base.bench
+
+      - name: Benchmark head
+        run: |
+          git checkout --detach "${{ github.sha }}"
+          go test ./tests -run=^$ -bench='BenchmarkConnPool|BenchmarkPushPop|BenchmarkMoveToFront|BenchmarkRemoveMiddle' -benchmem -count=10 > /tmp/head.bench
+
+      - name: Benchstat report
+        run: |
+          "$(go env GOPATH)/bin/benchstat" /tmp/base.bench /tmp/head.bench | tee /tmp/benchstat.txt
+
+      - name: Fail on major regression
+        run: |
+          awk '
+            BEGIN { bad=0 }
+            /^Benchmark|^geomean/ {
+              for (i=1; i<=NF; i++) {
+                if ($i ~ /^\+[0-9.]+%$/) {
+                  d=$i
+                  gsub(/\+|%/, "", d)
+                  if (d+0 > 10.0) {
+                    bad=1
+                    print "major regression:", $0
+                    break
+                  }
+                }
+              }
+            }
+            END { exit bad }
+          ' /tmp/benchstat.txt
